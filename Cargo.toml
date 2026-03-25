@@ -1,0 +1,9 @@
+[package]
+name = "session-self-bot"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+libsession = { git = "https://github.com/blockgameentity/libsession" }
+dotenvy = "0.15"
+prost = "0.13"
