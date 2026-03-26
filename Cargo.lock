@@ -476,10 +476,11 @@ dependencies = [
 [[package]]
 name = "libsession"
 version = "0.1.0"
-source = "git+https://github.com/blockgameentity/libsession#7cc6fe72cf9bfd7852eb6e2a5f3882618dd54e6e"
+source = "git+https://github.com/blockgameentity/libsession#02d2336c17eaf171951f6324b60887fd4ceeacb5"
 dependencies = [
  "base64",
  "bindgen",
+ "http",
  "prost",
  "serde",
  "serde_json",
