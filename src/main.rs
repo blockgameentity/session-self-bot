@@ -1,102 +1,12 @@
 mod constants;
 
-use std::ffi::CStr;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use libsession::events::namespace;
-use libsession::{GroupAdmin, Identity, Poller};
+use libsession::{GroupAdmin, Identity, Poller, UserGroups, extract_body, hex_decode, decrypt_incoming};
 
-use constants::{ALLOWED_SENDER, GROUP_PUBKEY_HEX, GROUP_SECRET_HEX, PREFIX};
-
-// ── Protobuf structs for decoding incoming Content messages ─────────────────
-
-#[derive(prost::Message)]
-struct ProtoContent {
-    #[prost(message, optional, tag = "1")]
-    data_message: Option<ProtoDataMessage>,
-}
-
-#[derive(prost::Message)]
-struct ProtoDataMessage {
-    #[prost(string, optional, tag = "1")]
-    body: Option<String>,
-}
-
-// ── FFI: session_decrypt_incoming from libsession-util ───────────────────────
-// The static library is already linked transitively via the libsession crate.
-
-unsafe extern "C" {
-    /// Decrypts a DM ciphertext using the SessionProtocol.
-    /// On success writes the sender's session ID (null-terminated, 67-byte buf)
-    /// and allocates plaintext that the caller must free().
-    fn session_decrypt_incoming(
-        ciphertext_in: *const u8,
-        ciphertext_len: usize,
-        ed25519_privkey: *const u8,  // 64 bytes
-        session_id_out: *mut u8,     // 67-byte output buffer
-        plaintext_out: *mut *mut u8,
-        plaintext_len: *mut usize,
-    ) -> bool;
-
-    fn free(ptr: *mut std::ffi::c_void);
-}
-
-// ── Helpers ──────────────────────────────────────────────────────────────────
-
-fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
-        return None;
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-        .collect()
-}
-
-/// Decrypt a raw swarm message using the receiver's ed25519 secret key.
-/// Returns (sender_session_id, plaintext_bytes) on success.
-fn decrypt_incoming(ciphertext: &[u8], ed25519_secret: &[u8; 64]) -> Option<(String, Vec<u8>)> {
-    let mut session_id_buf = [0u8; 67];
-    let mut plaintext_ptr: *mut u8 = std::ptr::null_mut();
-    let mut plaintext_len: usize = 0;
-
-    let ok = unsafe {
-        session_decrypt_incoming(
-            ciphertext.as_ptr(),
-            ciphertext.len(),
-            ed25519_secret.as_ptr(),
-            session_id_buf.as_mut_ptr(),
-            &mut plaintext_ptr,
-            &mut plaintext_len,
-        )
-    };
-
-    if !ok || plaintext_ptr.is_null() {
-        return None;
-    }
-
-    let session_id = unsafe {
-        CStr::from_ptr(session_id_buf.as_ptr() as *const i8)
-            .to_string_lossy()
-            .into_owned()
-    };
-
-    let plaintext = unsafe {
-        std::slice::from_raw_parts(plaintext_ptr, plaintext_len).to_vec()
-    };
-
-    unsafe { free(plaintext_ptr as *mut std::ffi::c_void) };
-
-    Some((session_id, plaintext))
-}
-
-/// Decode a protobuf Content message and extract the DataMessage body text.
-fn extract_body(content_bytes: &[u8]) -> Option<String> {
-    use prost::Message;
-    let content = ProtoContent::decode(content_bytes).ok()?;
-    content.data_message?.body
-}
+use constants::PREFIX;
 
 /// Parse `{PREFIX}invite <session_id>` from a message body.
 /// Returns the target session ID on match, or None.
@@ -116,6 +26,7 @@ fn main() {
     dotenvy::dotenv().ok();
 
     let mnemonic = std::env::var("MNEMONIC").expect("MNEMONIC not set in .env");
+    let allowed_sender = std::env::var("ALLOWED_SENDER").expect("ALLOWED_SENDER not set in .env");
 
     let identity = match Identity::from_mnemonic(mnemonic.trim()) {
         Ok(id) => {
@@ -128,16 +39,28 @@ fn main() {
         }
     };
 
-    // Decode group keys from constants
-    let group_pubkey: [u8; 32] = hex_decode(GROUP_PUBKEY_HEX)
-        .expect("invalid GROUP_PUBKEY_HEX")
-        .try_into()
-        .expect("GROUP_PUBKEY_HEX must be 64 hex chars (32 bytes)");
+    // Fetch owned group keys from the network
+    let user_groups = match UserGroups::from_network(&identity) {
+        Ok(ug) => ug,
+        Err(e) => {
+            eprintln!("Failed to fetch groups from network: {e}");
+            return;
+        }
+    };
 
-    let group_secret: [u8; 64] = hex_decode(GROUP_SECRET_HEX)
-        .expect("invalid GROUP_SECRET_HEX")
+    let owned = user_groups
+        .groups()
+        .into_iter()
+        .find(|g| g.have_secretkey)
+        .expect("no owned group found");
+
+    // Group ID is "03" + 64 hex chars of the 32-byte pubkey
+    let group_pubkey: [u8; 32] = hex_decode(&owned.id[2..])
+        .expect("invalid group id")
         .try_into()
-        .expect("GROUP_SECRET_HEX must be 128 hex chars (64 bytes)");
+        .expect("group pubkey must be 32 bytes");
+
+    let group_secret: [u8; 64] = owned.secretkey.expect("owned group missing secretkey");
 
     let mut group = GroupAdmin::new(&identity.ed25519_secret, &group_pubkey, &group_secret)
         .expect("failed to init GroupAdmin");
@@ -148,6 +71,7 @@ fn main() {
     let (tx, rx) = mpsc::channel::<String>();
 
     let ed25519_secret = identity.ed25519_secret;
+    let allowed_sender_closure = allowed_sender.clone();
 
     let mut poller = Poller::new(&identity);
     poller.set_interval(Duration::from_secs(3));
@@ -158,7 +82,7 @@ fn main() {
             return;
         };
 
-        if sender != ALLOWED_SENDER {
+        if sender != allowed_sender_closure {
             return;
         }
 
@@ -184,7 +108,7 @@ fn main() {
     }
 
     println!(
-        "Bot started. Listening for commands from {ALLOWED_SENDER}...\n\
+        "Bot started. Listening for commands from {allowed_sender}...\n\
          Prefix: '{PREFIX}', expected command: {PREFIX}invite <session_id>"
     );
 

@@ -6,4 +6,3 @@ edition = "2024"
 [dependencies]
 libsession = { git = "https://github.com/blockgameentity/libsession" }
 dotenvy = "0.15"
-prost = "0.13"
